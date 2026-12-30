@@ -10,25 +10,62 @@ import Foundation
 import EventKit
 
 public struct RRule {
-    public static let dateFormatter: DateFormatter = {
-        let dateFormatter = DateFormatter()
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        return dateFormatter
-    }()
-    public static let ymdDateFormatter: DateFormatter = {
-        let dateFormatter = DateFormatter()
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyyMMdd"
-        return dateFormatter
-    }()
+    public static let dateFormatter = makeDateFormatter("yyyyMMdd'T'HHmmss'Z'")
+    public static let ymdDateFormatter = makeDateFormatter("yyyyMMdd")
 
-    internal static let ISO8601DateFormatter: DateFormatter = {
+    /// Writes the dates that go to rrule.js as `new Date('…')`.
+    internal static let ISO8601DateFormatter = makeDateFormatter("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
+
+    /// Makes a formatter that writes UTC dates with Western digits and Gregorian years, whatever the settings of the device are.
+    ///
+    /// The formatters used to follow the settings of the device. With Arabic digits, rrule.js got a date such as `٢٠٢٦-١٢-٣٠T٠٣:٠٤:٥١.٠٠٠Z`, which JavaScript cannot read. The year was then NaN, so the check for the last year (9999) never passed. The loop never ended, and the app stopped responding.
+    private static func makeDateFormatter(_ format: String) -> DateFormatter {
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.calendar = Calendar(identifier: .gregorian)
         dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        dateFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+        dateFormatter.dateFormat = format
         return dateFormatter
-    }()
+    }
+
+    /// Reads the text of DTSTART or UNTIL with `formatter`.
+    ///
+    /// Older versions wrote these dates with the calendar and the digits of the device. In Thai, 2026 was written as 2569. Such a year is far from now, so the text is read again with the calendar of the device. That date is used only if its year is near now. A rule that really ends in a far year, such as 9000, keeps that year.
+    /// - Parameters:
+    ///   - text: the text of the date.
+    ///   - formatter: `dateFormatter` or `ymdDateFormatter`.
+    ///   - deviceCalendar: the calendar that an older version wrote the date with.
+    internal static func date(from text: String, using formatter: DateFormatter, deviceCalendar: Calendar = .current) -> Date? {
+        // Changes digits such as "٢" to "2". The other characters stay as they are.
+        let westernText = String(text.map { character -> Character in
+            guard let digit = character.wholeNumberValue, (0...9).contains(digit) else {
+                return character
+            }
+            return Character(String(digit))
+        })
+
+        guard let date = formatter.date(from: westernText) else {
+            return nil
+        }
+
+        let nearYears = 1900...2200
+        let gregorian = Calendar(identifier: .gregorian)
+
+        guard !nearYears.contains(gregorian.component(.year, from: date)),
+              deviceCalendar.identifier != .gregorian,
+              let deviceFormatter = formatter.copy() as? DateFormatter else {
+            return date
+        }
+
+        deviceFormatter.calendar = deviceCalendar
+
+        guard let deviceDate = deviceFormatter.date(from: westernText),
+              nearYears.contains(gregorian.component(.year, from: deviceDate)) else {
+            return date
+        }
+
+        return deviceDate
+    }
 
     public static func ruleFromString(_ string: String) -> RecurrenceRule? {
         let string = string.trimmingCharacters(in: .whitespaces)
@@ -73,7 +110,7 @@ public struct RRule {
             }
 
             if ruleName == "DTSTART" {
-                if let startDate = dateFormatter.date(from: ruleValue) {
+                if let startDate = date(from: ruleValue, using: dateFormatter) {
                     recurrenceRule.startDate = startDate
                 } else if let startDate = realDate(ruleValue) {
                     recurrenceRule.startDate = startDate
@@ -81,7 +118,7 @@ public struct RRule {
             }
 
             if ruleName == "UNTIL" {
-                if let endDate = dateFormatter.date(from: ruleValue) {
+                if let endDate = date(from: ruleValue, using: dateFormatter) {
                     recurrenceRule.recurrenceEnd = EKRecurrenceEnd(end: endDate)
                 } else if let endDate = realDate(ruleValue) {
                     recurrenceRule.recurrenceEnd = EKRecurrenceEnd(end: endDate)
@@ -288,7 +325,7 @@ public struct RRule {
     static func realDate(_ dateString: String?) -> Date? {
         guard let dateString = dateString else { return nil }
         
-        let date = ymdDateFormatter.date(from: dateString)
+        let date = date(from: dateString, using: ymdDateFormatter)
         let destinationTimeZone = NSTimeZone.local
         let sourceGMTOffset = destinationTimeZone.secondsFromGMT(for: Date())
         
